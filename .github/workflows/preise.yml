@@ -1,0 +1,128 @@
+name: Preise und Verfuegbarkeit pruefen
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"   # montags frueh
+  workflow_dispatch:        # Button "Run workflow"
+
+permissions:
+  contents: write
+
+concurrency: preise
+
+jobs:
+  pruefen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shops abfragen
+        run: |
+          cat > /tmp/check.py <<'PYEOF'
+          import json, re, time, datetime, urllib.request, urllib.robotparser, urllib.parse, os
+          UA = "CGU218-Preischeck/1.0 (privat, woechentlich)"
+          AV = {"instock":"auf Lager","instoreonly":"nur im Laden","onlineonly":"auf Lager","limitedavailability":"wenige auf Lager",
+                "outofstock":"nicht auf Lager","soldout":"nicht auf Lager","discontinued":"nicht mehr erhältlich",
+                "backorder":"Bestellware","preorder":"Bestellware","madetoorder":"Bestellware"}
+          html = open("index.html", encoding="utf-8").read()
+          D, _ = json.JSONDecoder().raw_decode(html[html.index("const D=") + 8:])
+          jobs = {}
+          for g in D:
+              for r in g["rows"]:
+                  for s in r.get("src", []):
+                      nrs = {r["nr"]} | ({r["neu"]} if str(r.get("neu", "")).isdigit() else set())
+                      jobs.setdefault(s["u"], {}).setdefault(r["nr"], (nrs, s["p"]))
+          try: old = json.load(open("preise.json", encoding="utf-8"))["items"]
+          except Exception: old = {}
+
+          robots = {}
+          def allowed(u):
+              p = urllib.parse.urlsplit(u); base = f"{p.scheme}://{p.netloc}"
+              if base not in robots:
+                  rp = urllib.robotparser.RobotFileParser()
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(base + "/robots.txt", headers={"User-Agent": UA}), timeout=20) as f:
+                          rp.parse(f.read().decode("utf-8", "ignore").splitlines())
+                  except urllib.error.HTTPError as x:
+                      if x.code in (404, 410): rp.parse([])
+                      else: rp = None
+                  except Exception: rp = None
+                  robots[base] = rp
+              return robots[base] is not None and robots[base].can_fetch(UA, u)
+
+          def products(x):
+              if isinstance(x, list):
+                  for y in x: yield from products(y)
+              elif isinstance(x, dict):
+                  if "Product" in str(x.get("@type")) and x.get("offers"): yield x
+                  else:
+                      for y in x.values(): yield from products(y)
+
+          def price(v):
+              s = str(v).strip().replace("€", "").replace(" ", "")
+              if "," in s: s = s.replace(".", "").replace(",", ".")
+              try: return round(float(s), 2)
+              except ValueError: return None
+
+          def parse(page, nrs):
+              for m in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+                  try: data = json.loads(m)
+                  except ValueError: continue
+                  for pr in products(data):
+                      ident = " ".join(str(pr.get(k, "")) for k in ("sku", "mpn", "name", "url", "productID"))
+                      if not any(n in ident for n in nrs): continue
+                      o = pr["offers"]; o = o[0] if isinstance(o, list) and len(o) == 1 else o
+                      if not isinstance(o, dict): continue
+                      if o.get("priceCurrency", "EUR") != "EUR": continue
+                      a = str(o.get("availability", "")).rstrip("/").split("/")[-1].lower()
+                      return price(o.get("price")), AV.get(a)
+              t = re.search(r"<title[^>]*>(.*?)</title>", page, re.S | re.I)
+              if t and any(n in t.group(1) for n in nrs):
+                  ps = {price(x) for x in re.findall(r'itemprop=["\']price["\'][^>]*content=["\']([^"\']+)', page, re.I)}
+                  av = {x.lower() for x in re.findall(r'itemprop=["\']availability["\'][^>]*schema.org/(\w+)', page, re.I)}
+                  if len(ps) == 1: return ps.pop(), AV.get(av.pop()) if len(av) == 1 else None
+              return None, None
+
+          today = datetime.date.today().isoformat()
+          items, report = {}, []
+          for u, parts in jobs.items():
+              page, why = None, ""
+              if u.lower().endswith(".pdf") or "/pdfs/" in u: why = "PDF"
+              elif not allowed(u): why = "Shop erlaubt keine Abfrage (robots.txt)"
+              else:
+                  time.sleep(4)
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA, "Accept-Language": "de"}), timeout=30) as f:
+                          page = f.read(5_000_000).decode("utf-8", "ignore")
+                  except Exception as x: why = f"nicht erreichbar ({x})"
+              for nr, (nrs, oldp) in parts.items():
+                  key = nr + "|" + u
+                  p, v = parse(page, nrs) if page else (None, None)
+                  ref = price(re.sub(r"[^\d,]", "", oldp.split("netto")[0])) if re.match(r"\d", oldp) else None
+                  if p is not None and (p <= 0 or "netto" in oldp or (ref and not 0.4 * ref < p < 2.5 * ref)): p = None
+                  if p is None and v is None:
+                      if key in old: items[key] = old[key]
+                      report.append(f"-- {nr}  {u}  {why or 'keine eindeutigen Daten'}")
+                  else:
+                      e = {"d": today}
+                      if p is not None: e["p"] = p
+                      if v: e["v"] = v
+                      items[key] = e
+                      report.append(f"OK {nr}  {p}  {v}  {u}")
+
+          json.dump({"stand": today, "items": items}, open("preise.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+          txt = "\n".join(report); print(txt)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              ok = sum(l.startswith("OK") for l in report)
+              open(os.environ["GITHUB_STEP_SUMMARY"], "a").write(f"### {ok} von {len(report)} Angeboten aktualisiert\n\n```\n{txt}\n```\n")
+          PYEOF
+          python3 /tmp/check.py
+      - name: Ergebnis speichern
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add preise.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Preise und Verfuegbarkeit aktualisiert"
+          git pull --rebase
+          git push
